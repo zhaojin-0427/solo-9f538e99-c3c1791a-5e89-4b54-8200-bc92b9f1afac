@@ -45,6 +45,20 @@ CREATE TABLE IF NOT EXISTS bags (
     updated_at  TEXT NOT NULL
 );
 
+-- Derived search index over bags.features: one row per verified feature.
+-- value_norm is the same domain.normalize_value() form used by evaluation,
+-- so a normalized answer can exclude contradicting bags with index probes
+-- without parsing every bag's JSON.  Kept in the same write transaction as
+-- bags.features (service.register_bag / service.counter_check) and rebuilt
+-- from the JSON column at startup so a pre-existing SQLite volume migrates.
+CREATE TABLE IF NOT EXISTS bag_feature_index (
+    bag_id      INTEGER NOT NULL REFERENCES bags(id) ON DELETE CASCADE,
+    feature     TEXT NOT NULL,
+    value_raw   TEXT NOT NULL,
+    value_norm  TEXT NOT NULL,
+    PRIMARY KEY (bag_id, feature)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS claims (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     claim_no     TEXT NOT NULL UNIQUE,
@@ -122,6 +136,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bags_status ON bags(status);
+CREATE INDEX IF NOT EXISTS idx_bfi_feature_value
+    ON bag_feature_index(feature, value_norm, bag_id);
 CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_fingerprint ON claims(fingerprint);
 CREATE INDEX IF NOT EXISTS idx_events_claim ON events(claim_id);
@@ -167,6 +183,11 @@ def init_db(path: Path | str | None = None) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO ticket_counters (name, value) VALUES ('ticket', 0)"
         )
+        # Migrate an existing SQLite volume: populate the derived feature index
+        # from the JSON stored on every bag.  Idempotent (full rebuild).
+        from .domain import rebuild_bag_feature_index
+
+        rebuild_bag_feature_index(conn)
 
 
 @contextmanager

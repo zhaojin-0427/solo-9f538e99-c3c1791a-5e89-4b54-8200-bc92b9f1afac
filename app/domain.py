@@ -20,7 +20,7 @@ import re
 import sqlite3
 from typing import Any
 
-from .db import loads
+from .db import loads, transaction
 
 MIN_CORRECT = 2
 MAX_FEATURES = 5
@@ -64,6 +64,116 @@ def collect_bags(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         }
         for row in rows
     ]
+
+
+# ----------------------------------------------------------------- search index
+#
+# bags.features is JSON text and the comparison normalization is Python's
+# normalize_value() (trim / whitespace collapse / casefold), which SQLite
+# cannot reproduce exactly.  bag_feature_index is a derived index carrying
+# the normalized value of every registered feature.  It is maintained inside
+# the same transaction as the JSON column and rebuilt at startup, so the
+# indexed pre-filter always agrees with the rule engine below.
+
+
+def sync_bag_feature_index(
+    conn: sqlite3.Connection, bag_id: int, features: dict[str, str]
+) -> None:
+    """Upsert every feature of one bag into the normalized index."""
+    rows = [
+        (bag_id, key, str(value), normalize_value(value))
+        for key, value in features.items()
+    ]
+    conn.executemany(
+        "INSERT INTO bag_feature_index "
+        "(bag_id, feature, value_raw, value_norm) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(bag_id, feature) DO UPDATE SET "
+        "value_raw = excluded.value_raw, "
+        "value_norm = excluded.value_norm",
+        rows,
+    )
+
+
+def rebuild_bag_feature_index(conn: sqlite3.Connection) -> int:
+    """Rebuild the whole derived index from bags.features JSON.
+
+    Runs in one transaction so the index is never observed half-populated.
+    Returns the number of indexed feature rows.
+    """
+    with transaction(conn):
+        conn.execute("DELETE FROM bag_feature_index")
+        indexed = 0
+        rows = conn.execute("SELECT id, features FROM bags").fetchall()
+        payload: list[tuple[Any, ...]] = []
+        for row in rows:
+            features = loads(row["features"], {})
+            for key, value in features.items():
+                payload.append(
+                    (row["id"], key, str(value), normalize_value(value))
+                )
+        if payload:
+            conn.executemany(
+                "INSERT INTO bag_feature_index "
+                "(bag_id, feature, value_raw, value_norm) VALUES (?, ?, ?, ?)",
+                payload,
+            )
+        indexed = len(payload)
+    return indexed
+
+
+def select_candidate_bags(
+    conn: sqlite3.Connection, answers: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Index-backed candidate pre-filter.
+
+    A bag stays in the candidate set exactly when, for every answered
+    feature, it has no registered value that contradicts the normalized
+    answer.  A bag that never registered the feature has no index row and is
+    therefore retained -- unverified features never exclude a bag, matching
+    ``evaluate``.
+
+    Only the surviving candidates' JSON details are read; contradicting bags
+    are ruled out by index probes on ``bag_feature_index``.  Ordering is
+    ``bags.id``, identical to ``collect_bags``.
+    """
+    norm_answers = {key: normalize_value(value) for key, value in answers.items()}
+    conditions: list[str] = []
+    params: list[Any] = []
+    for feature, answer_norm in norm_answers.items():
+        # Bound feature/value as parameters; the SQL shape is fixed.
+        conditions.append(
+            "NOT EXISTS ("
+            "SELECT 1 FROM bag_feature_index AS bfi "
+            "WHERE bfi.bag_id = b.id AND bfi.feature = ? "
+            "AND bfi.value_norm <> ?)"
+        )
+        params.extend((feature, answer_norm))
+
+    sql = (
+        "SELECT b.id AS id, b.code AS code, b.features AS features "
+        "FROM bags AS b "
+        "WHERE b.status = 'in_cabinet'"
+        + (" AND " + " AND ".join(conditions) if conditions else "")
+        + " ORDER BY b.id"
+    )
+    rows = conn.execute(sql, params).fetchall()
+    return [
+        {"id": row["id"], "code": row["code"], "features": loads(row["features"], {})}
+        for row in rows
+    ]
+
+
+def evaluate_indexed(
+    conn: sqlite3.Connection, answers: dict[str, str]
+) -> dict[str, Any]:
+    """Evaluate answers after the index has removed contradicting bags.
+
+    The pre-filter is exact for the candidate rule, so running the unchanged
+    :func:`evaluate` on the loaded subset yields the same candidates, counts,
+    ordering and follow-up suggestions as a full cabinet scan.
+    """
+    candidate_bags = select_candidate_bags(conn, answers)
+    return evaluate(conn, answers, bags=candidate_bags)
 
 
 def evaluate(

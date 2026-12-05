@@ -165,16 +165,7 @@ def counter_check(
 def get_followups(
     claim_no: str, conn: sqlite3.Connection = Depends(get_conn)
 ) -> dict[str, Any]:
-    claim = service.get_claim(conn, claim_no)
-    return {
-        "claim_no": claim_no,
-        "status": claim["status"],
-        "open_questions": claim["questions"],
-        "counter_check_suggestions": claim["evaluation"]["counter_check_suggestions"],
-        "question_suggestions": claim["evaluation"]["question_suggestions"],
-        "next_action": claim["next_action"],
-        "stats": claim["stats"],
-    }
+    return service.get_followups(conn, claim_no)
 
 
 @router.post(

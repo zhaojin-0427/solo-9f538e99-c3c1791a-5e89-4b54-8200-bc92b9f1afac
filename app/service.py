@@ -87,6 +87,7 @@ def register_bag(
             (code, dumps(features), ts, ts),
         )
         bag_id = cur.lastrowid
+        domain.sync_bag_feature_index(conn, bag_id, features)
         _event(conn, None, bag_id, "bag_registered", {"code": code, "features": features})
     return get_bag(conn, bag_id)
 
@@ -366,6 +367,67 @@ def get_claim(conn: sqlite3.Connection, claim_no: str) -> dict[str, Any]:
     return build_claim(conn, claim_no)
 
 
+def _claim_stats(
+    conn: sqlite3.Connection, claim_id: int, open_questions: list[dict[str, Any]]
+) -> dict[str, int]:
+    check_rows = conn.execute(
+        "SELECT bag_id FROM counter_checks WHERE claim_id = ? ORDER BY id",
+        (claim_id,),
+    ).fetchall()
+    question_count = conn.execute(
+        "SELECT COUNT(*) AS n FROM questions WHERE claim_id = ?", (claim_id,)
+    ).fetchone()["n"]
+    return {
+        "counter_checks_extra_bags": len({row["bag_id"] for row in check_rows}),
+        "counter_checks": len(check_rows),
+        "questions_asked": question_count,
+        "open_questions": len(open_questions),
+    }
+
+
+def get_followups(conn: sqlite3.Connection, claim_no: str) -> dict[str, Any]:
+    """Return the followups payload via the indexed candidate pre-filter.
+
+    The full cabinet is no longer parsed: the normalized feature index first
+    excludes bags with a verified value contradicting an answer, and only the
+    remaining candidates' JSON details are evaluated by the unchanged rule
+    engine.  Every read (claim, evaluation, ticket/handover, open questions,
+    stats) runs in one read transaction, so the returned suggestions,
+    computed status and statistics all describe the same committed snapshot.
+    Cabinet state is always read fresh, so a registration, counter-check or
+    handover posted under *any* claim is visible on the next query.
+    """
+    conn.execute("BEGIN")
+    try:
+        claim = find_claim(conn, claim_no)
+        answers = loads(claim["answers"], {})
+        ev = domain.evaluate_indexed(conn, answers)
+        ticket = _ticket(conn, claim["id"])
+        handover = _handover(conn, claim["id"])
+        open_questions = _open_questions(conn, claim["id"])
+        handed_over = handover is not None
+        status = _compute_status(
+            claim, ev, open_questions, ticket, handover
+        )
+        next_action = _build_next_action(
+            ev, open_questions, ticket, handed_over, status
+        )
+        stats = _claim_stats(conn, claim["id"], open_questions)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return {
+        "claim_no": claim["claim_no"],
+        "status": status,
+        "open_questions": open_questions,
+        "counter_check_suggestions": ev["counter_check_suggestions"],
+        "question_suggestions": ev["question_suggestions"],
+        "next_action": next_action,
+        "stats": stats,
+    }
+
+
 def list_claims(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute("SELECT claim_no FROM claims ORDER BY id").fetchall()
     return [build_claim(conn, row["claim_no"]) for row in rows]
@@ -488,6 +550,9 @@ def counter_check(
             "UPDATE bags SET features = ?, updated_at = ? WHERE id = ?",
             (dumps(features), ts, bag["id"]),
         )
+        # Keep the normalized search index in the same committed transaction;
+        # the new value becomes visible to every claim's next followups query.
+        domain.sync_bag_feature_index(conn, bag["id"], features)
         _event(
             conn, claim["id"], bag["id"], "counter_check",
             {"feature": feature, "value": value, "checked_by": checked_by},
