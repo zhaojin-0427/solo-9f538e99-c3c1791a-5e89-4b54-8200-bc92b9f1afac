@@ -1,0 +1,15 @@
+services:
+  claim-desk:
+    build: .
+    image: lostfound-claim-desk:1.0.0
+    container_name: lostfound-claim-desk
+    ports:
+      - "${DESK_PORT:-8000}:8000"
+    environment:
+      LOSTFOUND_DB: /data/lostfound.db
+    volumes:
+      - desk-data:/data
+    restart: unless-stopped
+
+volumes:
+  desk-data:
